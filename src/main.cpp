@@ -43,6 +43,7 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
 #include <QtCore/QLoggingCategory>
+#include <QtCore/QTextStream>
 #include <QtGui/QImageReader>
 #include <QtWidgets/QApplication>
 
@@ -189,7 +190,7 @@ int printCompletions(const char* argv0, const QStringList& args) {
   cmds += fileArg;
 
   const QSet<QString> dirArg{"-use",          "-update",     "-dups-in",
-                             "-nuke-dups-in", "-similar-in", "-move"};
+                             "-nuke-dups-in", "-nuke-dups-in-until-clean", "-similar-in", "-move"};
   cmds += dirArg;
 
   const QSet<QString> fileOrDirArg{"-similar-to", "-select-path", "-select-files",
@@ -355,7 +356,6 @@ int printCompletions(const char* argv0, const QStringList& args) {
 
 static char inputChar(char defaultOption) {
   fflush(stdout);
-  fflush(stdin);
   char ch = 0, option = defaultOption;
 
   // non-newline, valid option
@@ -558,31 +558,122 @@ Engine& engine() {
   return *_engine;
 }
 
-static void nuke(const MediaGroup& group) {
-  engine().db->remove(group);
-  QSet<QString> zips;   // ask to delete each zip once
-  bool yesAll = false;  // don't ask again
-  for (auto& m : std::as_const(group)) {
-    QString path = m.path();
-    if (auto archive = m.parseArchivePath()) {
-      path = archive->parentPath.toString();
-      if (zips.contains(path)) continue;
-      zips.insert(path);
+struct NukeState {
+  QSet<QString> declinedArchives;
+  bool yesAllArchives = false;
+};
 
-      if (!yesAll) {
+struct NukeResult {
+  int trashed = 0;
+  bool ok = true;
+};
+
+static NukeResult nuke(const MediaGroup& group, NukeState& state) {
+  NukeResult result;
+  MediaGroup removed;
+  QSet<QString> processed;
+  for (auto& m : std::as_const(group)) {
+    const QString path = m.containerPath();
+    if (processed.contains(path) || state.declinedArchives.contains(path)) continue;
+    processed.insert(path);
+    const bool archive = bool(m.parseArchivePath());
+    if (archive) {
+      if (!state.yesAllArchives) {
         qFlushMessageLog();
         printf("\nnuke: %s\nnuke: zips cannot be modified, trash entire zip? [y/N/a]: ",
-               qUtf8Printable(m.path()));
+               qUtf8Printable(logSafePath(m.path())));
         char ch = inputChar('N');
         if (ch == 'a' || ch == 'A')
-          yesAll = true;
-        else if (ch != 'Y' && ch != 'y')
+          state.yesAllArchives = true;
+        else if (ch != 'Y' && ch != 'y') {
+          state.declinedArchives.insert(path);
           continue;
+        }
       }
     }
-    if (!DesktopHelper::moveToTrash(path)) exit(-1);
+    MediaGroup entries;
+    if (archive) {
+      // Trashing a ZIP removes every indexed member, not just the selected duplicates.
+      for (const QString& indexedPath : engine().db->indexedFiles())
+        if (indexedPath.startsWith(path + ":"))
+          entries.append(engine().db->mediaWithPath(indexedPath));
+    } else if (m.id() != 0) {
+      entries.append(m);
+    }
+
+    if (!DesktopHelper::moveToTrash(path) || QFileInfo::exists(path)) {
+      qCritical() << "nuke: trash failed; retaining index entries for" << logSafePath(path);
+      result.ok = false;
+      break;
+    }
+    removed += entries;
+    ++result.trashed;
   }
-  qInfo() << group.count() << "nuked";
+  if (!removed.isEmpty()) engine().db->remove(removed);
+  qInfo() << result.trashed << "nuked";
+  return result;
+}
+
+struct NukePass {
+  MediaGroup files;
+  qsizetype groups = 0;
+};
+
+static NukePass planNukePass(const MediaGroupList& groups, const MediaGroupList& protectedGroups,
+                            const QDir& target, const NukeState& state) {
+  auto inside = [&target](const QString& path) {
+    const QString relative = target.relativeFilePath(path);
+    return !QDir::isAbsolutePath(relative) && relative != ".." && !relative.startsWith("../");
+  };
+
+  QHash<QString, QString> canonical;
+  QHash<QString, QVector<qsizetype>> affectedGroups;
+  QVector<int> survivors(protectedGroups.size(), 0);
+  qsizetype totalCopies = 0, checkedCopies = 0;
+  for (const MediaGroup& group : protectedGroups) totalCopies += group.size();
+  PROGRESS_LOGGER(pl, "checking cleanup survivors:<PL> %percent %step copies", totalCopies);
+  for (qsizetype i = 0; i < protectedGroups.size(); ++i) {
+    QSet<QString> files;
+    for (const Media& m : protectedGroups[i]) {
+      const QString path = m.containerPath();
+      if (!canonical.contains(path)) {
+        const QFileInfo info(path);
+        canonical.insert(path, info.isFile() ? info.canonicalFilePath() : QString());
+      }
+      const QString realPath = canonical.value(path);
+      if (!realPath.isEmpty()) files.insert(realPath);
+      pl.stepRateLimited(checkedCopies++);
+    }
+    survivors[i] = files.size();
+    for (const QString& file : files) affectedGroups[file].append(i);
+  }
+  pl.end(checkedCopies);
+
+  NukePass pass;
+  QSet<QString> selected;
+  for (const MediaGroup& group : groups) {
+    if (std::none_of(group.begin(), group.end(),
+                     [&](const Media& m) { return inside(m.containerPath()); }))
+      continue;
+    ++pass.groups;
+    for (const Media& m : group) {
+      const QString path = m.containerPath();
+      if (!inside(path) || state.declinedArchives.contains(path)) continue;
+      const QString realPath = canonical.value(path);
+      if (selected.contains(realPath)) break;
+      if (realPath.isEmpty() || !inside(realPath)) continue;
+      const auto affected = affectedGroups.value(realPath);
+      if (affected.isEmpty() ||
+          std::any_of(affected.begin(), affected.end(),
+                      [&](qsizetype i) { return survivors[i] <= 1; }))
+        continue;
+      pass.files.append(m);
+      selected.insert(realPath);
+      for (qsizetype i : affected) --survivors[i];
+      break;
+    }
+  }
+  return pass;
 }
 
 void waitFuture(const QFuture<void>& future, const QString& format) {
@@ -1041,49 +1132,96 @@ int main(int argc, char** argv) {
       selection.clear();
       queryResult = engine().db->dupsByMd5(p);
       qInfo("dups-in: %lld groups found", queryResult.count());
-    } else if (arg == "-nuke-dups-in") {
-      // dups *in* directory ~ similar-to
-      QString path = nextArg();
+    } else if (arg == "-nuke-dups-in" || arg == "-nuke-dups-in-until-clean") {
+      const bool repeat = arg == "-nuke-dups-in-until-clean";
+      const QString command = arg.mid(1);
+      const QFileInfo info(nextArg());
+      const QString path = info.canonicalFilePath();
+      if (!info.isDir() || path.isEmpty()) {
+        qCritical() << command << ": specified dir does not exist or cannot be resolved";
+        return EXIT_FAILURE;
+      }
+      const QDir target(path);
+      SearchParams queryParams = params;
+      if (repeat) {
+        queryParams.inSet = false;
+        queryParams.set.clear();
+      }
+      const MediaGroupList original = engine().db->dupsByMd5(queryParams);
+      NukeState state;
+      NukePass pass = planNukePass(original, original, target, state);
 
-      QFileInfo info(path);
-      if (!info.isDir() || !info.exists()) qFatal("nuke-dups-in: specified dir does not exist");
-
-      path = info.absoluteFilePath();
-
-      MediaGroupList list = engine().db->dupsByMd5(params);
-      MediaGroupList filtered;
-      for (const MediaGroup& g : list)
-        for (const Media& m : g)
-          if (m.path().startsWith(path)) {
-            filtered.append(g);
-            if (params.verbose) qInfo() << "nuke-dups-in:" << m.path();
-            break;
+      QFile progressFile;
+      if (repeat) {
+        progressFile.setFileName(engine().db->indexPath() + "/nuke-dups-in-until-clean.log");
+        if (!progressFile.open(QFile::WriteOnly | QFile::Append)) {
+          qCritical() << command << ": cannot open progress log" << progressFile.errorString();
+          return EXIT_FAILURE;
+        }
+      }
+      QTextStream progress(&progressFile);
+      auto report = [&](const QString& text, bool error = false) {
+        const QString message = command + ": " + text;
+        if (error)
+          qCritical().noquote() << message;
+        else
+          qInfo().noquote() << message;
+        if (repeat) {
+          progress << message << "\n";
+          progress.flush();
+          if (progress.status() != QTextStream::Ok || !progressFile.flush()) {
+            qCritical() << command << ": cannot write progress log" << progressFile.errorString();
+            qFlushMessageLog();
+            exit(EXIT_FAILURE);
           }
+        }
+        qFlushMessageLog();
+      };
+      report(QString("started %1; %2 duplicate groups involve the target folder")
+                 .arg(QDateTime::currentDateTime().toString(Qt::ISODate)).arg(pass.groups));
+      if (pass.groups > 0) {
+        printf("%s: %lld duplicate groups; %sproceed [y/N]: ", qUtf8Printable(command),
+               pass.groups, repeat ? "repeat until clean; " : "");
+        const char ch = inputChar('N');
+        if (ch != 'Y' && ch != 'y') {
+          report("cancelled; no files trashed");
+          continue;
+        }
+      }
 
-      qInfo() << "nuke-dups-in:" << filtered.count() << "duplicates in" << path;
-      if (filtered.count() <= 0) continue;
-
-      qFlushMessageLog();
-      printf("nuke-dups-in: %lld items will be trashed, proceed [y/N]: ", filtered.count());
-      char ch = inputChar('N');
-      if (ch == 'Y' || ch == 'y') {
-        int nuked = 0;
-        MediaGroup toRemove;
-        for (const MediaGroup& group : filtered) {
-          // only remove one of the dups; it could be dup of
-          // another in the same path
-          // -dups-in <dir> -nuke would delete them all
-          for (const Media& m : group)
-            if (m.path().startsWith(path)) {
-              toRemove.append(m);
-              break;
-            }
+      int passes = 0, totalTrashed = 0;
+      while (pass.groups > 0) {
+        if (pass.files.isEmpty()) {
+          report(QString("no safe progress; %1 duplicate groups remain "
+                         "(declined archives, unavailable files, or survivor protection)")
+                     .arg(pass.groups), true);
+          return EXIT_FAILURE;
+        }
+        ++passes;
+        report(QString("pass %1: starting; %2 duplicate groups, %3 files selected")
+                   .arg(passes).arg(pass.groups).arg(pass.files.size()));
+        const NukeResult result = nuke(pass.files, state);
+        totalTrashed += result.trashed;
+        if (!result.ok) {
+          report(QString("pass %1: trash failed after %2 files; stopped")
+                     .arg(passes).arg(result.trashed), true);
+          return EXIT_FAILURE;
         }
 
-        nuke(toRemove);
-        qInfo("nuke-dups-in: %d nuked, updating db", nuked);
-        engine().db->remove(toRemove);
+        // Preserve original groups even after they become unique: a later ZIP
+        // deletion must not remove their last surviving copy.
+        const MediaGroupList fresh = engine().db->dupsByMd5(queryParams);
+        pass = planNukePass(fresh, original, target, state);
+        report(QString("pass %1: finished; %2 files trashed; %3 duplicate groups remain")
+                   .arg(passes).arg(result.trashed).arg(pass.groups));
+        if (!repeat) break;
+        if (result.trashed == 0 && pass.groups > 0) {
+          report(QString("no safe progress; %1 duplicate groups remain").arg(pass.groups), true);
+          return EXIT_FAILURE;
+        }
       }
+      if (repeat)
+        report(QString("clean after %1 passes; %2 files trashed").arg(passes).arg(totalTrashed));
     } else if (arg == "-nuke-weeds") {
       const auto weeds = engine().db->weeds();
       if (weeds.count() <= 0) {
@@ -1103,9 +1241,10 @@ int main(int argc, char** argv) {
       printf("\nnuke-weeds: %lld items will be trashed, proceed [y/N]: ", toRemove.count());
       char ch = inputChar('N');
       if (ch == 'Y' || ch == 'y') {
-        nuke(toRemove);
-        qInfo("nuke-weeds: %lld nuked, updating db", weeds.count());
-        engine().db->remove(toRemove);
+        NukeState state;
+        const NukeResult result = nuke(toRemove, state);
+        if (!result.ok) return EXIT_FAILURE;
+        qInfo("nuke-weeds: %d files trashed", result.trashed);
       }
     } else if (arg == "-nuke") {
       if (selection.count() > 0) {
@@ -1113,7 +1252,8 @@ int main(int argc, char** argv) {
         printf("\nnuke: about to move %lld items to trash, proceed? [y/N]: ", selection.count());
         char ch = inputChar('N');
         if (ch == 'Y' || ch == 'y') {
-          nuke(selection);
+          NukeState state;
+          if (!nuke(selection, state).ok) return EXIT_FAILURE;
           selection.clear();
         }
       } else

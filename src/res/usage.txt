@@ -71,6 +71,12 @@ Batch Deletion
   * deletion uses system trash location/api by default
   * set CBIRD_TRASH_DIR to your own location
   -nuke-dups-in <dir>              delete dups under <dir> only
+  -nuke-dups-in-until-clean <dir>  repeat exact-duplicate cleanup until no indexed duplicate
+                                   groups involve <dir>; keep a surviving copy of each group
+                                   - confirm once for all passes; ZIP deletion still needs approval
+                                   - print each pass and remaining group count to stdout
+                                   - append progress to _index/nuke-dups-in-until-clean.log
+                                   - stop with an error if no safe progress is possible
   -nuke-weeds                      delete all weeds
   -nuke                            delete selection
 
@@ -244,4 +250,3 @@ Examples
   find near duplicates (video)    cbird -update -p.alg video -p.dht 7 -p.vtrim 1000 -similar -show
   group photo sets by month       cbird -select-type 1 -group-by exif#Photo.DateTimeOriginal#month -folders -show
   browse items, 16 per page       cbird -select-all -max-per-page 16 -show
-

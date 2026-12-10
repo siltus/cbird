@@ -1,0 +1,10 @@
+QT = core gui sql testlib
+CONFIG += console c++17 release link_pkgconfig
+CONFIG -= app_bundle debug_and_release
+TEMPLATE = app
+TARGET = runtest-testnukedups
+DESTDIR = $$_PRO_FILE_PWD_/../_win32/workflow-tests
+OBJECTS_DIR = $$DESTDIR/nuke-obj
+MOC_DIR = $$OBJECTS_DIR
+PKGCONFIG += quazip1-qt6
+SOURCES = testnukedups.cpp
