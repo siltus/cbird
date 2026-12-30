@@ -56,6 +56,14 @@ jobs:
       #  run: |
       #    sudo apt-get update
 
+      - name: Build Qt image plugins missing from the CI image
+        shell: bash
+        run: |
+          source /build/mxe.env
+          if [[ ! -f "$MXE_DIR/usr/$MXE_TARGET/qt6/plugins/imageformats/qwebp.dll" ]]; then
+            make -C "$MXE_DIR" MXE_TARGETS="$MXE_TARGET" MXE_USE_CCACHE= JOBS="$(nproc)" qt6-qtimageformats
+          fi
+
       - name: Configure
         shell: bash
         run: |

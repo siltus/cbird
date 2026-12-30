@@ -73,6 +73,7 @@ RUN  ./build-mxe.sh \
     exiv2 \
     qt6-qtbase \
     qt6-qt5compat \
+    qt6-qtimageformats \
     vulkan-loader \
     vulkan-headers \
     libraw \

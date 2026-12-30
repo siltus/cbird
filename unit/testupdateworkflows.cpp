@@ -118,6 +118,26 @@ class TestUpdateWorkflows : public QObject {
     checkMedia(root, {{"Secret Holiday.png", 1}});
   }
 
+#ifdef Q_OS_WIN
+  void indexesWebP() {
+    QTemporaryDir temp(QDir(_root).filePath("cbird-webp-XXXXXX"));
+    QVERIFY(temp.isValid());
+    // A 128x96 lossless WebP, independent of the test runner's image plugins.
+    const auto webp = QByteArray::fromBase64(
+        "UklGRioAAABXRUJQVlA4TB0AAAAvf8AXAA8Q87//8x8OhASE/6clB6SI/k8Aaf7u/wA=");
+    QFile image(temp.filePath("sample.webp"));
+    QVERIFY(image.open(QIODevice::WriteOnly));
+    QCOMPARE(image.write(webp), webp.size());
+    image.close();
+
+    auto args = updateArgs(temp.path());
+    args << "-i.algos" << "dct" << "-update";
+    QByteArray output;
+    run(_cbird, args, output);
+    checkMedia(temp.path(), {{"sample.webp", 1}});
+  }
+#endif
+
   void supportedVideoContainers_data() {
     QTest::addColumn<QString>("fileName");
     QTest::addColumn<QString>("codec");

@@ -10,6 +10,11 @@ QT_DIR="$MXE_DIR/usr/$MXE_TARGET/qt6"
 QT_BIN="$QT_DIR/bin"
 STRIP="$MXE_DIR/usr/bin/$MXE_TARGET-strip"
 
+if [[ ! -s "$QT_DIR/plugins/imageformats/qwebp.dll" ]]; then
+    echo "Missing Qt WebP plugin. Build qt6-qtimageformats in MXE before packaging." >&2
+    exit 1
+fi
+
 CROSS_BIN="$MXE_BIN"
 if [[ ! -d "$EXTRA_PREFIX/bin" ]]; then
     CROSS_BIN="$EXTRA_PREFIX/bin";
