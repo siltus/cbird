@@ -21,6 +21,7 @@ License along with cbird; if not, see
 #pragma once
 
 #include <QtWidgets/QAbstractItemDelegate>
+#include <QtCore/QRect>
 
 class MediaPage;
 
@@ -38,6 +39,7 @@ class MediaItemDelegate : public QAbstractItemDelegate {
   void setZoom(double zoom) { _zoom = zoom; }  // 0.0-1.0; 1.0==no zoom
   void setPan(const QPointF& pan) { _pan = pan; }
   void setTextHeight(int height) { _textHeight = height; }
+  void setHeaderControlsRect(const QRect& rect) { _headerControlsRect = rect; }
 
   void setScaleMode(int mode) { _scaleMode = mode; }
   int scaleMode() const { return _scaleMode; }
@@ -85,6 +87,7 @@ class MediaItemDelegate : public QAbstractItemDelegate {
   QPointF _pan;
   int _equalFilter = 0, _minFilter = 0, _magFilter = 0;
   int _textHeight = 100;
+  QRect _headerControlsRect;
   bool _debug = false;
 
   enum { SCALE_DOWN = 0, // scale large images to fit

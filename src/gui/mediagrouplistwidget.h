@@ -26,6 +26,9 @@
 #include <QtWidgets/QListWidget>
 
 class QMovie;
+class QLabel;
+class QPushButton;
+class DeferredDeletionQueue;
 
 class Database;
 class MediaItemDelegate;
@@ -206,6 +209,7 @@ class MediaGroupListWidget : public QListWidget {
 
  private:
   void closeEvent(QCloseEvent* event) override;
+  void resizeEvent(QResizeEvent* event) override;
   void keyPressEvent(QKeyEvent* event) override;
   bool eventFilter(QObject* obj, QEvent* event) override;
   void paintEvent(QPaintEvent* event) override;
@@ -268,6 +272,13 @@ class MediaGroupListWidget : public QListWidget {
   /// Remember locked folders
   void loadFolderLocks();
   void saveFolderLocks() const;
+
+  void setupDeletionQueue();
+  void syncDeletionQueue();
+  void updateDeletionQueueBar();
+  void flushDeletions();
+  void discardDeletedPaths(const QSet<QString>& paths);
+  void clearEmptyView();
 
   MediaPage* currentPage() const { return _list.at(_currentRow); }
 
@@ -360,6 +371,17 @@ class MediaGroupListWidget : public QListWidget {
   QTimer _oomTimer; // fires when we are oom on the image loader
 
   QHash<int, QMovie*> _movies; // animated GIF players keyed by group index
+
+  DeferredDeletionQueue* _deletionQueue = nullptr;
+  QWidget* _deletionBar = nullptr;
+  QLabel* _deletionCount = nullptr;
+  QLabel* _deletionEmpty = nullptr;
+  QPushButton* _flushDeletions = nullptr;
+  QPushButton* _clearDeletions = nullptr;
+  QHash<MediaPage*, MediaGroup> _deferredItems;
+  QSet<MediaPage*> _deferredPages;
+  QSet<QAction*> _queueDisabledActions;
+  bool _closeAfterFlush = false;
 
   /// Start QMovie for animated GIFs on the current page
   void startMovies();

@@ -20,6 +20,7 @@
    <https://www.gnu.org/licenses/>.  */
 #include "mediagrouplistwidget.h"
 #include "cropwidget.h"
+#include "deferreddeletionqueue.h"
 #include "mediabrowser.h"
 #include "mediaitemdelegate.h"
 #include "mediapage.h"
@@ -60,6 +61,9 @@
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QHBoxLayout>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QPushButton>
 
 #ifdef LW_RLIMIT
 #include <sys/resource.h>  // setrlimit()
@@ -372,12 +376,14 @@ MediaGroupListWidget::MediaGroupListWidget(const MediaGroupList& list,
   // coalesce item updates (mainly from image loading completion),
   connect(&_updateTimer, &QTimer::timeout, [this] {
     _updateTimer.stop();
+    if (_list.isEmpty()) return;
     updateItems();
   });
 
   // coalesce media loading, scrolling produces a lot of unused requests otherwise
   connect(&_loadTimer, &QTimer::timeout,[this]{
     _loadTimer.stop();
+    if (_list.isEmpty() || (_deletionQueue && _deletionQueue->isFlushing())) return;
     MediaPage* page = currentPage();
     qDebug()  << "loadtimer: page" << page->row  << "preload" << (_preloadPage ? _preloadPage->row : -1);
 
@@ -553,9 +559,10 @@ MediaGroupListWidget::MediaGroupListWidget(const MediaGroupList& list,
   }
   WidgetHelper::addAction(settings, text, Qt::Key_Return, this, SLOT(chooseAction()));
 
-  WidgetHelper::addAction(settings, "Navigate/Browse Parent", Qt::Key_Tab, this,
-                          SLOT(browseParentAction()))
-      ->setEnabled(_options.db != nullptr);
+  a = WidgetHelper::addAction(settings, "Navigate/Browse Parent", Qt::Key_Tab, this,
+                             SLOT(browseParentAction()));
+  a->setEnabled(_options.db != nullptr);
+  a->setShortcutContext(Qt::WidgetShortcut);
 
   WidgetHelper::addAction(settings, "Navigate/Forward", Qt::ALT | Qt::Key_Down, this,
                           SLOT(nextGroupAction()))
@@ -659,6 +666,8 @@ MediaGroupListWidget::MediaGroupListWidget(const MediaGroupList& list,
     qDebug() << "found text box height:" << y;
     _itemDelegate->setTextHeight(y);
   }
+
+  setupDeletionQueue();
 }
 
 MediaGroupListWidget::~MediaGroupListWidget() {
@@ -680,8 +689,232 @@ MediaGroupListWidget::~MediaGroupListWidget() {
   waitLoaders();
   for (MediaPage* page : _list) delete page;
   for (MediaPage* page : _deletedPages) delete page;
+  for (MediaPage* page : _deferredPages) delete page;
+  _deferredItems.clear();
   __imgAlloc->compact();
   Q_ASSERT(__imgAlloc->freeKb() == 0);
+}
+
+void MediaGroupListWidget::setupDeletionQueue() {
+  if (_options.flags & MediaWidgetOptions::FlagDisableDelete) return;
+  _deletionQueue = DeferredDeletionQueue::forDatabase(_options.db);
+  _deletionBar = new QWidget(this);
+  _deletionBar->setObjectName("deletionQueueBar");
+  auto* layout = new QHBoxLayout(_deletionBar);
+  layout->setContentsMargins(2, 0, 2, 0);
+  layout->setSpacing(4);
+  _deletionCount = new QLabel(_deletionBar);
+  _deletionCount->setObjectName("queuedDeletionCount");
+  _deletionCount->setWordWrap(true);
+  layout->addWidget(_deletionCount, 1);
+  _flushDeletions = new QPushButton("Flush", _deletionBar);
+  _flushDeletions->setObjectName("flushDeletionsButton");
+  _flushDeletions->setToolTip("Move queued files to trash and update the index");
+  _flushDeletions->setShortcut(QKeySequence(Qt::ALT | Qt::Key_F));
+  _clearDeletions = new QPushButton("Clear", _deletionBar);
+  _clearDeletions->setObjectName("clearDeletionQueueButton");
+  _clearDeletions->setToolTip("Cancel queued deletions and restore hidden items");
+  _clearDeletions->setShortcut(QKeySequence(Qt::ALT | Qt::Key_C));
+  for (auto* button : {_flushDeletions, _clearDeletions}) {
+    button->setMinimumHeight(44);
+    button->setAutoDefault(true);
+    button->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(button);
+  }
+  _deletionEmpty = new QLabel(viewport());
+  _deletionEmpty->setObjectName("deletionQueueEmpty");
+  _deletionEmpty->setAlignment(Qt::AlignCenter);
+  _deletionEmpty->setWordWrap(true);
+  _deletionEmpty->hide();
+
+  connect(_flushDeletions, &QPushButton::clicked, this, &self::flushDeletions);
+  connect(_clearDeletions, &QPushButton::clicked, _deletionQueue,
+          &DeferredDeletionQueue::clear);
+  connect(_deletionQueue, &DeferredDeletionQueue::changed, this, &self::syncDeletionQueue);
+  connect(_deletionQueue, &DeferredDeletionQueue::filesRemoved, this, &self::discardDeletedPaths);
+  connect(_deletionQueue, &DeferredDeletionQueue::flushingStarted, this, [this] {
+    _loadTimer.stop();
+    stopMovies();
+    cancelOtherLoaders({});
+    waitLoaders();
+  });
+  connect(_deletionQueue, &DeferredDeletionQueue::finished, this, [this] {
+    if (_closeAfterFlush && _deletionQueue->count() == 0) close();
+    _closeAfterFlush = false;
+  });
+  syncDeletionQueue();
+}
+
+void MediaGroupListWidget::discardDeletedPaths(const QSet<QString>& paths) {
+  for (auto it = _deferredItems.begin(); it != _deferredItems.end(); ++it)
+    it.value().removeIf([&](const Media& m) { return paths.contains(m.containerPath()); });
+}
+
+void MediaGroupListWidget::syncDeletionQueue() {
+  if (!_deletionQueue) return;
+  MediaPage* current = _list.isEmpty() ? nullptr : currentPage();
+  const int previousRow = _currentRow;
+  QVector<MediaPage*> pages = _list;
+  for (MediaPage* page : std::as_const(_deferredPages)) pages.append(page);
+  bool changed = false;
+  for (MediaPage* page : std::as_const(pages)) {
+    auto& hidden = _deferredItems[page];
+    for (const Media& m : std::as_const(hidden))
+      if (!_deletionQueue->contains(m.containerPath())) {
+        if (!page->group.isEmpty()) page->removeAnalysis();
+        Media restored = m;
+        if (_options.db && m.id() != 0) {
+          restored = _options.db->mediaWithId(m.id());
+          if (restored.id() != m.id()) continue;
+        }
+        page->group.append(restored);
+        changed = true;
+      }
+    hidden.removeIf([this](const Media& m) {
+      return !_deletionQueue->contains(m.containerPath());
+    });
+
+    MediaGroup visible;
+    for (const Media& m : std::as_const(page->group)) {
+      if (!MediaPage::isAnalysis(m) && _deletionQueue->contains(m.containerPath())) {
+        Media saved = m;
+        saved.setImage(QImage());
+        saved.setData(QByteArray());
+        hidden.append(saved);
+        changed = true;
+      } else {
+        visible.append(m);
+      }
+    }
+    if (visible.size() != page->group.size()) {
+      if (!visible.isEmpty() && MediaPage::isAnalysis(visible.last())) visible.removeLast();
+      page->group = visible;
+    }
+    if (page->countNonAnalysis() < 2 && (!hidden.isEmpty() || _deferredPages.contains(page))) {
+      if (_list.removeOne(page)) {
+        page->unloadData();
+        _deferredPages.insert(page);
+        changed = true;
+      }
+      if (hidden.isEmpty()) {
+        _deferredPages.remove(page);
+        _deletedPages.insert(page);
+      }
+    } else if (_deferredPages.remove(page)) {
+      _list.append(page);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    stopMovies();
+    if (_list.isEmpty()) {
+      clearEmptyView();
+      setWindowTitle("Queued deletions");
+    } else {
+      std::sort(_list.begin(), _list.end(),
+                [](const MediaPage* a, const MediaPage* b) { return a->id < b->id; });
+      const int found = current ? _list.indexOf(current) : -1;
+      const int row = found >= 0 ? found : previousRow;
+      _currentRow = qBound(0, row, int(_list.size()) - 1);
+      loadRow(_currentRow);
+    }
+  }
+  updateDeletionQueueBar();
+}
+
+void MediaGroupListWidget::updateDeletionQueueBar() {
+  if (!_deletionBar) return;
+  const bool busy = _deletionQueue->isFlushing();
+  const int count = _deletionQueue->count();
+  QString text = QString("Queued: %1").arg(count);
+  if (busy)
+    text += QString("\nDeleting %1/%2")
+                .arg(_deletionQueue->attempted()).arg(_deletionQueue->total());
+  else if (_deletionQueue->failures() > 0)
+    text += QString("\n%1 failed; retry").arg(_deletionQueue->failures());
+  _deletionCount->setText(text);
+  _deletionCount->setToolTip(_deletionQueue->failures() > 0
+      ? QString("%1 deletions failed. Press Flush to retry, or Clear to cancel.")
+            .arg(_deletionQueue->failures())
+      : "Files stay on disk until you press Flush.");
+  _flushDeletions->setEnabled(count > 0 && !busy);
+  _clearDeletions->setEnabled(count > 0 && !busy);
+  const QCursor cursor(count > 0 && !busy ? Qt::PointingHandCursor : Qt::ForbiddenCursor);
+  _flushDeletions->setCursor(cursor);
+  _clearDeletions->setCursor(cursor);
+
+  if (!viewportMargins().isNull()) setViewportMargins(0, 0, 0, 0);
+  const int availableWidth = qMax(1, viewport()->width());
+  const int barWidth = qMin(availableWidth, _deletionBar->sizeHint().width());
+  const int barHeight = _deletionBar->layout()->totalHeightForWidth(barWidth);
+  int center = availableWidth / 2;
+  int bestDistance = availableWidth;
+  for (int i = 1; i < this->count(); ++i) {
+    const QRect left = visualItemRect(item(i - 1));
+    const QRect right = visualItemRect(item(i));
+    if (right.top() != visualItemRect(item(0)).top()) break;
+    const int gap = (left.right() + right.left()) / 2;
+    const int distance = qAbs(gap - availableWidth / 2);
+    if (distance < bestDistance) {
+      center = gap;
+      bestDistance = distance;
+    }
+  }
+  const QRect header(qBound(0, center - barWidth / 2, availableWidth - barWidth),
+                     10, barWidth, barHeight);
+  _deletionBar->setGeometry(header.translated(viewport()->pos()));
+  _deletionBar->raise();
+  _itemDelegate->setHeaderControlsRect(header);
+  _deletionEmpty->setGeometry(viewport()->rect().adjusted(12, header.bottom() + 12, -12, -12));
+  _deletionEmpty->setText(count > 0
+      ? "No comparisons left.\nFlush queued deletions or clear the queue to restore them."
+      : "No comparisons left.\nYou can close this window.");
+  _deletionEmpty->setVisible(_list.isEmpty());
+
+  const bool blocked = busy || _list.isEmpty();
+  if (blocked) {
+    for (QAction* action : actions()) {
+      if (action->property("group").toString() == "Window") continue;
+      if (action->isEnabled()) {
+        _queueDisabledActions.insert(action);
+        action->setEnabled(false);
+      }
+    }
+  } else {
+    for (QAction* action : std::as_const(_queueDisabledActions)) action->setEnabled(true);
+    _queueDisabledActions.clear();
+  }
+  viewport()->setEnabled(!busy);
+  viewport()->update();
+}
+
+void MediaGroupListWidget::clearEmptyView() {
+  _loadTimer.stop();
+  _updateTimer.stop();
+  _preloadPage = nullptr;
+  cancelOtherLoaders({});
+  stopMovies();
+  clear();
+  _currentRow = -1;
+  updateDeletionQueueBar();
+}
+
+void MediaGroupListWidget::flushDeletions() {
+  for (const QString& path : _deletionQueue->paths())
+    if (_lockedFolders.contains(QFileInfo(path).absolutePath())) {
+      QMessageBox dialog(QMessageBox::Warning, "Queued deletion: folder locked",
+                         "Unlock the queued file's folder or clear the queue before flushing.",
+                         QMessageBox::Ok, this);
+      Theme::instance().execDialog(&dialog);
+      return;
+    }
+  _deletionQueue->flush();
+}
+
+void MediaGroupListWidget::resizeEvent(QResizeEvent* event) {
+  super::resizeEvent(event);
+  updateDeletionQueueBar();
 }
 
 //---------- events -------------------//
@@ -738,12 +971,48 @@ bool MediaGroupListWidget::eventFilter(QObject* obj, QEvent* event) {
 }
 
 void MediaGroupListWidget::closeEvent(QCloseEvent* event) {
+  if (_deletionQueue && _deletionQueue->isFlushing()) {
+    event->ignore();
+    return;
+  }
+  if (_deletionQueue && _deletionQueue->count() > 0) {
+    QMessageBox dialog(QMessageBox::Warning, "Pending deletions",
+                       QString("%1 files are queued, but have not been deleted.\n"
+                               "Flush them now or discard the queue without deleting files?")
+                           .arg(_deletionQueue->count()),
+                       QMessageBox::NoButton, this);
+    dialog.setObjectName("pendingDeletionCloseDialog");
+    auto* flush = dialog.addButton("Flush", QMessageBox::AcceptRole);
+    flush->setObjectName("flushPendingOnClose");
+    auto* discard = dialog.addButton("Discard queue", QMessageBox::DestructiveRole);
+    discard->setObjectName("discardPendingOnClose");
+    auto* cancel = dialog.addButton("Cancel", QMessageBox::RejectRole);
+    cancel->setObjectName("cancelPendingClose");
+    dialog.setDefaultButton(cancel);
+    dialog.setEscapeButton(cancel);
+    Theme::instance().execDialog(&dialog);
+    if (dialog.clickedButton() == discard) {
+      _deletionQueue->clear();
+    } else {
+      event->ignore();
+      if (dialog.clickedButton() == flush) {
+        _closeAfterFlush = true;
+        flushDeletions();
+        if (!_deletionQueue->isFlushing()) _closeAfterFlush = false;
+      }
+      return;
+    }
+  }
   waitLoaders();
   super::closeEvent(event);
   this->deleteLater();
 }
 
 void MediaGroupListWidget::keyPressEvent(QKeyEvent* event) {
+  if (_list.isEmpty()) {
+    super::keyPressEvent(event);
+    return;
+  }
   // up/down key moves to the next group if we're on the first/last row of the group
   // note: Mac OS X will set KeypadModifier, so check for valid modifiers too
   const auto validModifiers = Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier
@@ -780,6 +1049,10 @@ void MediaGroupListWidget::paintEvent(QPaintEvent* event) {
 }
 
 void MediaGroupListWidget::wheelEvent(QWheelEvent* event) {
+  if (_list.isEmpty() || (_deletionQueue && _deletionQueue->isFlushing())) {
+    event->accept();
+    return;
+  }
   const int yDelta = event->angleDelta().y();
   const int xDelta = event->angleDelta().x();
 
@@ -819,7 +1092,6 @@ void MediaGroupListWidget::show() { Theme::instance().showWindow(this, _maximize
 
 void MediaGroupListWidget::close() {
   super::close();
-  this->deleteLater(); // why? seems unsafe
 }
 
 //-------- context menu ----------//
@@ -874,7 +1146,8 @@ QMenu* MediaGroupListWidget::dirMenu(const char* slot) {
 
 void MediaGroupListWidget::execContextMenu(const QPoint& p) {
   QMenu* menu = new QMenu;
-  if (_options.db) {
+  if (_options.db && !_list.isEmpty() &&
+      (!_deletionQueue || !_deletionQueue->isFlushing())) {
     QMenu* dirs = dirMenu(SLOT(moveFileAction()));
     QAction* act = new QAction("Move File to ...", this);
     act->setMenu(dirs);
@@ -961,12 +1234,24 @@ void MediaGroupListWidget::removeSiblings(bool deleteFiles) {
 
     {
       QMessageBox dialog(QMessageBox::Warning, qq("Delete All Siblings?"),
-                         qq("Move all matches to trash with parent folder?\n\n%1").arg(basePath),
+                         (_deletionQueue ? qq("Queue all matches in this folder for deletion?\n\n%1")
+                                         : qq("Move all matches to trash with parent folder?\n\n%1"))
+                             .arg(basePath),
                          QMessageBox::No | QMessageBox::Yes, this);
 
       int result = Theme::instance().execDialog(&dialog);
       if (result != QMessageBox::Yes) return;
     }
+  }
+
+  if (deleteFiles && _deletionQueue) {
+    QVector<QPair<Media, Media>> pending;
+    for (MediaPage* page : _list)
+      for (const Media& m : std::as_const(page->group))
+        if (!MediaPage::isAnalysis(m) && m.dirPath() == basePath)
+          pending.append(qMakePair(m, Media()));
+    _deletionQueue->enqueue(pending);
+    return;
   }
 
   MediaGroup toRemove;
@@ -1003,6 +1288,7 @@ void MediaGroupListWidget::removeSiblings(bool deleteFiles) {
     deletePage(index);
 
   if (_list.isEmpty()) {
+    clearEmptyView();
     close();
   } else {
     if (_currentRow >= _list.count()) _currentRow = _list.count() - 1;
@@ -1042,6 +1328,8 @@ void MediaGroupListWidget::removeSelection(bool deleteFiles, bool replace, bool 
 
   QSet<int> removedIndices; // group indexes
   QSet<int> removedIds; // database media ids
+  QSet<QString> approvedArchives;
+  QVector<QPair<Media, Media>> deferred;
 
   // stop QMovie on items about to be deleted (releases file handles)
   if (deleteFiles) {
@@ -1082,22 +1370,33 @@ void MediaGroupListWidget::removeSelection(bool deleteFiles, bool replace, bool 
 
     QString path = m.containerPath();
     {
-      static bool skipDeleteConfirmation = false;
+      static bool skipQueuedConfirmation = false;
+      static bool skipImmediateConfirmation = false;
+      bool& skipDeleteConfirmation = _deletionQueue && !replace
+          ? skipQueuedConfirmation : skipImmediateConfirmation;
       int button = 0;
       const QString fileName = QFileInfo(path).fileName();
-      if (m.isArchived()) {
+      if (m.isArchived() && approvedArchives.contains(path)) {
+        button = QMessageBox::Yes;
+      } else if (m.isArchived()) {
         QMessageBox dialog(QMessageBox::Warning, qq("Delete Zip Confirmation"),
-                           qq("The selected file is a member of \"%1\"\n\n"
-                              "Modification of zip archives is unsupported. Move the "
-                              "entire zip to the trash?")
+                           (_deletionQueue && !replace
+                                ? qq("The selected file is a member of \"%1\"\n\n"
+                                     "Queue the entire zip for deletion when you press Flush?")
+                                : qq("The selected file is a member of \"%1\"\n\n"
+                                     "Modification of zip archives is unsupported. Move the "
+                                     "entire zip to the trash?"))
                                .arg(fileName),
                            QMessageBox::No | QMessageBox::Yes, this);
         button = Theme::instance().execDialog(&dialog);
+        if (button == QMessageBox::Yes) approvedArchives.insert(path);
       } else if (skipDeleteConfirmation) {
         button = QMessageBox::Yes;
       } else {
         QMessageBox dialog(QMessageBox::Warning, qq("Delete File Confirmation"),
-                           qq("Move this file to the trash?\n\n%1").arg(fileName),
+                           (_deletionQueue && !replace
+                                ? qq("Queue this file for deletion when you press Flush?\n\n%1")
+                                : qq("Move this file to the trash?\n\n%1")).arg(fileName),
                            QMessageBox::No | QMessageBox::Yes | QMessageBox::YesToAll, this);
         button = Theme::instance().execDialog(&dialog);
       }
@@ -1106,6 +1405,14 @@ void MediaGroupListWidget::removeSelection(bool deleteFiles, bool replace, bool 
         skipDeleteConfirmation = true;
       else if (button != QMessageBox::Yes)
         return;
+    }
+
+    if (_deletionQueue && !replace) {
+      Media original;
+      if (_options.trackWeeds && !m.isArchived() && page->isPair())
+        original = page->group[(index + 1) % 2];
+      deferred.append(qMakePair(m, original));
+      continue;
     }
 
     if (!DesktopHelper::moveToTrash(path)) return;
@@ -1144,6 +1451,12 @@ void MediaGroupListWidget::removeSelection(bool deleteFiles, bool replace, bool 
 
     } // not archived
   } // for each selected item
+
+  if (!deferred.isEmpty()) {
+    _deletionQueue->enqueue(deferred);
+    if (auto* w = window()) w->activateWindow();
+    return;
+  }
 
   if (removedIndices.count() <= 0) return;
 
@@ -2035,6 +2348,14 @@ void MediaGroupListWidget::resizePage(bool more) {
 //---------- navigation action -------------//
 
 void MediaGroupListWidget::chooseAction() {
+  if (_options.selectionMode == MediaWidgetOptions::SelectExitCode &&
+      _deletionQueue && _deletionQueue->count() > 0) {
+    QMessageBox dialog(QMessageBox::Information, "Pending deletions",
+                       "Flush or clear the deletion queue before choosing an item and exiting.",
+                       QMessageBox::Ok, this);
+    Theme::instance().execDialog(&dialog);
+    return;
+  }
   MediaGroup g = selectedMedia();
   if (!g.empty()) emit mediaSelected(g);
 }
@@ -2436,6 +2757,10 @@ void MediaGroupListWidget::itemCountChanged() {
     if (_currentRow >= _list.count()) _currentRow--;
 
     if (_currentRow < 0) {
+      clearEmptyView();
+      if (_deletionQueue && _deletionQueue->count() > 0) {
+        return;
+      }
       qInfo() << "closing view, nothing left to display";
       close();
       return;
@@ -2528,6 +2853,10 @@ void MediaGroupListWidget::cancelOtherLoaders(QSet<const MediaPage*> keep) {
 }
 
 void MediaGroupListWidget::loaderOutOfMemory() {
+  if (_list.isEmpty()) {
+    cancelOtherLoaders({});
+    return;
+  }
   MediaPage* current = currentPage();
   if (_loaders.count() > 0) {
     QVector<int> rows;
@@ -2592,7 +2921,7 @@ void MediaGroupListWidget::loadOne(MediaPage* page, int index) {
   connect(w, &QFutureWatcher<void>::finished, [this, w] {
     Media& loaded = w->media;
     bool canceled = w->isCanceled();
-    bool preload = w->page != currentPage();
+    bool preload = _list.isEmpty() || w->page != currentPage();
     bool oom = w->oom;
     bool purged =!_loadedPages.contains(w->page);
 

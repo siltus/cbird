@@ -108,7 +108,10 @@ void MediaItemDelegate::paint(QPainter* painter,
   const Media& m = _page->group[index.row()];
 
   const QRect tightRect = painter->fontMetrics().tightBoundingRect(qq("Ay"));
-  const int topInfoHeight = tightRect.height() + SPACING * 2;
+  const int normalInfoHeight = tightRect.height() + SPACING * 2;
+  const int topInfoHeight = _headerControlsRect.intersects(option.rect)
+      ? qMax(normalInfoHeight, _headerControlsRect.bottom() - option.rect.top() + 1)
+      : normalInfoHeight;
 
   QRect rect = option.rect.adjusted(0, topInfoHeight, 0, -_textHeight);
 
@@ -255,9 +258,32 @@ void MediaItemDelegate::paint(QPainter* painter,
 
     rect = option.rect;
     rect.setHeight(topInfoHeight);
+    int alignment = Qt::AlignCenter | Qt::AlignVCenter;
+    const int infoWidth = painter->fontMetrics().horizontalAdvance(info);
+    QRect textRect(rect.center().x() - infoWidth / 2, rect.top(), infoWidth, rect.height());
+    const bool headerCollision = textRect.intersects(_headerControlsRect);
+    if (headerCollision) {
+      QRect left = rect;
+      left.setRight(qMin(rect.right(), _headerControlsRect.left() - SPACING));
+      QRect right = rect;
+      right.setLeft(qMax(rect.left(), _headerControlsRect.right() + SPACING));
+      if (left.width() >= right.width()) {
+        rect = left;
+        alignment = Qt::AlignRight | Qt::AlignVCenter;
+      } else {
+        rect = right;
+        alignment = Qt::AlignLeft | Qt::AlignVCenter;
+      }
+    }
     painter->setOpacity(Theme::INFO_OPACITY);
     painter->setPen(palette.text().color());
-    painter->drawText(rect, info, Qt::AlignCenter | Qt::AlignVCenter);
+    if (!rect.isEmpty()) {
+      if (headerCollision)
+        painter->drawText(rect, alignment,
+                          painter->fontMetrics().elidedText(info, Qt::ElideRight, rect.width()));
+      else
+        painter->drawText(rect, info, Qt::AlignCenter | Qt::AlignVCenter);
+    }
     painter->setOpacity(1.0);
 
     const ColorDescriptor& cd = m.colorDescriptor();
